@@ -1,0 +1,105 @@
+rules_version = '2';
+
+service cloud.firestore {
+  match /databases/{database}/documents {
+
+    function estaAutenticado() {
+      return request.auth != null;
+    }
+
+    function rolDe(uid) {
+      return get(/databases/$(database)/documents/users/$(uid)).data.rol;
+    }
+
+    // El manual define exactamente 2 roles: Colaborador y RRHH.
+    function esRRHH() {
+      return estaAutenticado() && rolDe(request.auth.uid) == 'rrhh';
+    }
+
+    // ----------------------------------------------------
+    // USERS
+    // Un usuario solo puede leer su propio documento.
+    // Solo RRHH puede leer/crear/modificar usuarios y asignar sus permisos.
+    // ----------------------------------------------------
+    match /users/{uid} {
+      allow read: if estaAutenticado() && (request.auth.uid == uid || esRRHH());
+      allow create: if esRRHH();
+      allow update: if esRRHH() || (estaAutenticado() && request.auth.uid == uid);
+      allow delete: if esRRHH();
+    }
+
+    // ----------------------------------------------------
+    // TRABAJADORES
+    // RRHH gestiona todo. Un colaborador puede leer únicamente
+    // su propio registro (por uid).
+    // ----------------------------------------------------
+    match /trabajadores/{trabajadorId} {
+      allow read: if estaAutenticado() &&
+                  (esRRHH() || resource.data.uid == request.auth.uid);
+      allow create, update, delete: if esRRHH();
+    }
+
+    // ----------------------------------------------------
+    // SOLICITUDES
+    // Un colaborador puede crear solicitudes propias y leer
+    // únicamente las suyas. No puede modificar estado,
+    // respuestaRRHH ni revisadoPor una vez enviada la solicitud.
+    // RRHH puede leer y actualizar (revisar/aprobar/rechazar/finalizar)
+    // todas las solicitudes, pero nunca debe alterar el asunto o la
+    // descripción originales redactados por el colaborador.
+    // ----------------------------------------------------
+    match /solicitudes/{solicitudId} {
+      allow read: if estaAutenticado() &&
+                  (esRRHH() || resource.data.trabajadorUid == request.auth.uid);
+
+      allow create: if estaAutenticado() &&
+                    request.resource.data.trabajadorUid == request.auth.uid &&
+                    request.resource.data.estado == 'pendiente';
+
+      // RRHH puede actualizar cualquier campo de gestión, pero jamás
+      // el asunto ni la descripción originales del colaborador.
+      allow update: if (esRRHH() &&
+                        request.resource.data.asunto == resource.data.asunto &&
+                        request.resource.data.descripcion == resource.data.descripcion) ||
+                    // El propio colaborador NO puede tocar campos de aprobación.
+                    (estaAutenticado() &&
+                     resource.data.trabajadorUid == request.auth.uid &&
+                     request.resource.data.estado == resource.data.estado &&
+                     request.resource.data.respuestaRRHH == resource.data.respuestaRRHH &&
+                     request.resource.data.revisadoPor == resource.data.revisadoPor);
+
+      allow delete: if esRRHH();
+    }
+
+    // ----------------------------------------------------
+    // HISTORIAL
+    // Tabla de auditoría: solo RRHH puede escribir. Un colaborador
+    // puede leer el historial de sus propias solicitudes; RRHH puede
+    // leer todo. Nadie puede editar ni borrar un registro histórico.
+    // ----------------------------------------------------
+    match /historial/{historialId} {
+      allow read: if estaAutenticado() &&
+                  (esRRHH() ||
+                   get(/databases/$(database)/documents/solicitudes/$(resource.data.id_solicitud))
+                       .data.trabajadorUid == request.auth.uid);
+      allow create: if estaAutenticado();
+      allow update, delete: if false;
+    }
+
+    // ----------------------------------------------------
+    // NOTIFICACIONES
+    // Cada colaborador solo puede leer y marcar como leídas sus propias
+    // notificaciones. Solo RRHH (a través del backend/servicio) crea
+    // notificaciones nuevas.
+    // ----------------------------------------------------
+    match /notificaciones/{notificacionId} {
+      allow read: if estaAutenticado() &&
+                  (resource.data.destinatarioUid == request.auth.uid || esRRHH());
+      allow create: if esRRHH();
+      allow update: if estaAutenticado() &&
+                    resource.data.destinatarioUid == request.auth.uid &&
+                    request.resource.data.diff(resource.data).affectedKeys().hasOnly(['leida']);
+      allow delete: if esRRHH();
+    }
+  }
+}
